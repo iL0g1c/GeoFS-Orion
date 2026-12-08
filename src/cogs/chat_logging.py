@@ -15,6 +15,12 @@ ANSI_RESET = "\u001b[0m"
 DISCORD_LIMIT = 2000
 CODE_WRAP = len("```ansi\n```")
 
+# Log how long each pollChat / flushMongo / flushDiscord tick took.
+# LOG_IDLE_FLUSHES=False skips flush ticks that had nothing to write,
+# which otherwise add ~3 log lines per second of pure noise.
+LOG_LOOP_TIMES = True
+LOG_IDLE_FLUSHES = False
+
 
 class ChatLogging(commands.Cog):
     """
@@ -72,6 +78,19 @@ class ChatLogging(commands.Cog):
     async def pollChat(self):
         self._tick_seq += 1
         tick_id = self._tick_seq
+        loop_start = time.perf_counter()
+        status = {"result": "ok", "msgs": 0, "fetch": 0.0}
+        try:
+            await self._poll_once(tick_id, status)
+        finally:
+            if LOG_LOOP_TIMES:
+                self.logger.info(
+                    "[pollChat] tick %d took %.3fs (getMessages=%.3fs) result=%s msgs=%d",
+                    tick_id, time.perf_counter() - loop_start, status["fetch"],
+                    status["result"], status["msgs"],
+                )
+
+    async def _poll_once(self, tick_id, status):
         t0 = time.monotonic()
         try:
             messages = await asyncio.to_thread(self.multiplayerAPI.getMessages)
@@ -79,14 +98,17 @@ class ChatLogging(commands.Cog):
             # getMessages' own 20 s soft deadline; no asyncio.wait_for here,
             # because cancelling the await would NOT stop the worker thread and
             # the next tick would start a second getMessages racing on lastMsgID.
+            status["result"], status["fetch"] = "timeout", time.monotonic() - t0
             await self._on_poll_failure(tick_id)
             return
         except Exception:
+            status["result"], status["fetch"] = "error", time.monotonic() - t0
             self.logger.exception("[tick %d] getMessages error", tick_id)
             await self._on_poll_failure(tick_id)
             return
 
         elapsed = time.monotonic() - t0
+        status["fetch"], status["msgs"] = elapsed, len(messages)
         if elapsed > 0.5:
             self._slow_ticks += 1
         self.logger.debug("[tick %d] getMessages %.2fs msgs=%d", tick_id, elapsed, len(messages))
@@ -137,25 +159,40 @@ class ChatLogging(commands.Cog):
     # ------------------------------------------------------------------ MongoDB
     @tasks.loop(seconds=0.5)
     async def flushMongo(self):
-        await self._write_mongo()
+        t0 = time.perf_counter()
+        count, ok = await self._write_mongo()
+        if LOG_LOOP_TIMES and (count or LOG_IDLE_FLUSHES):
+            self.logger.info(
+                "[flushMongo] took %.3fs docs=%d result=%s",
+                time.perf_counter() - t0, count, "ok" if ok else "failed",
+            )
 
     async def _write_mongo(self):
+        """Returns (docs attempted, succeeded)."""
         if not self._pending_docs:
-            return
+            return 0, True
         docs, self._pending_docs = self._pending_docs, []
         try:
             # pymongo is blocking; run it in a worker thread so it never stalls
             # the event loop (and with it the poll loop and the Discord gateway).
             await asyncio.to_thread(self.collection.insert_many, docs, ordered=False)
+            return len(docs), True
         except Exception as e:
             self.logger.error("MongoDB insert of %d chat docs failed: %s", len(docs), e)
             # put them back at the front so they are retried next flush
             self._pending_docs = docs + self._pending_docs
+            return len(docs), False
 
     # ------------------------------------------------------------------ Discord
     @tasks.loop(seconds=1.5)
     async def flushDiscord(self):
-        await self._send_discord()
+        t0 = time.perf_counter()
+        lines, sent, ok = await self._send_discord()
+        if LOG_LOOP_TIMES and (lines or LOG_IDLE_FLUSHES):
+            self.logger.info(
+                "[flushDiscord] took %.3fs lines=%d messages_sent=%d result=%s",
+                time.perf_counter() - t0, lines, sent, "ok" if ok else "failed",
+            )
 
     async def _get_channel(self):
         if self._chat_channel is None:
@@ -164,16 +201,21 @@ class ChatLogging(commands.Cog):
         return self._chat_channel
 
     async def _send_discord(self):
+        """Returns (lines attempted, Discord messages sent, succeeded)."""
         if not self._pending_lines:
-            return
+            return 0, 0, True
         lines, self._pending_lines = self._pending_lines, []
+        sent = 0
         try:
             channel = await self._get_channel()
             for chunk in self._chunk(lines):
                 await channel.send(f"```ansi\n{chunk}```", allowed_mentions=AllowedMentions.none())
+                sent += 1
+            return len(lines), sent, True
         except Exception as e:
             self.logger.error("Discord chat send failed (%d lines dropped from Discord, still in DB): %s",
                               len(lines), e)
+            return len(lines), sent, False
 
     @staticmethod
     def _chunk(lines):
