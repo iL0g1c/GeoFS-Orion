@@ -19,13 +19,13 @@ class ChatLogging(commands.Cog):
         self._last_msgid_change_ts = time.time()
         self._tick_seq = 0
         self.logger = Logger
-        self.chat_channel_id = self.config.load_config()["chatLogChannel"]
 
         # Initialize multiplayer session and configs
         SESSION_ID = SessionID
         ACCOUNT_ID = AccountID
         self.multiplayerAPI = MultiplayerAPI(SESSION_ID, ACCOUNT_ID)
         self.config = Config(self.bot)
+        self.chat_channel_id = self.config.load_config()["chatLogChannel"]
 
         self.mongo_db_database = MongoDBDatabase
     
