@@ -31,7 +31,7 @@ def make_session() -> requests.Session:
     s.mount("https://", adapter)
 
     # avoid stale TLS sockets
-    s.headers.update({"Connection": "close"})
+    # s.headers.update({"Connection": "close"})
     return s
 
 
