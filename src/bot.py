@@ -32,6 +32,7 @@ class Orion(commands.Bot):
 
         self.lock = asyncio.Lock()
         self.throttleInterval = 0.2
+        self._dispatch_tasks = set()
 
         mongo_db_url = f"mongodb://{DATABASE_USER}:{DATABASE_TOKEN}@{DATABASE_IP}:27017/?directConnection=true&serverSelectionTimeoutMS=2000&authSource={DATABASE_NAME}"
         self.mongo_db_database = MongoClient(mongo_db_url)[DATABASE_NAME]
@@ -84,14 +85,18 @@ class Orion(commands.Bot):
                 if event_type in batches:
                     batches[event_type].append(item.get("data", item))
 
-            await self.dispatch_messages_batch("aircraft_change", batches["aircraft_change"], self.format_aircraft_messages)
-            await self.dispatch_messages_batch("new_account", batches["new_account"], self.format_new_account_messages)
-            await self.dispatch_messages_batch("callsign_change", batches["callsign_change"], self.format_callsign_messages)
-            await self.dispatch_messages_batch("teleportation", batches["teleportation"], self.format_teleport_messages)
-            await self.dispatch_messages_batch("activity_change", batches["activity_change"], self.format_activity_messages)
+            # Send to Discord in the background. Sending inline (plus the 0.2 s
+            # throttle sleep per category) used to add up to ~1-2 s to every tick.
+            task = asyncio.create_task(self.dispatch_all(batches))
+            self._dispatch_tasks.add(task)  # keep a reference so it isn't garbage-collected
+            task.add_done_callback(self._dispatch_tasks.discard)
 
             end_time = time.time()
-            self.logger.info(f"The loop took {end_time - start_time:.2f} seconds to execute.")
+            t = getattr(geofs_monitor, "last_timings", {})
+            self.logger.info(
+                f"The loop took {end_time - start_time:.2f} seconds to execute. "
+                + " ".join(f"{k}={v:.2f}s" for k, v in t.items())
+            )
         except Exception as e:
             self.logger.error(f"process_tasks loop failed this tick: {e}")
 
@@ -102,6 +107,13 @@ class Orion(commands.Bot):
     @process_tasks.error
     async def process_tasks_error(self, error):
         self.logger.error(f"Process_tasks loop crashed with error: {error}")
+
+    async def dispatch_all(self, batches):
+        await self.dispatch_messages_batch("aircraft_change", batches["aircraft_change"], self.format_aircraft_messages)
+        await self.dispatch_messages_batch("new_account", batches["new_account"], self.format_new_account_messages)
+        await self.dispatch_messages_batch("callsign_change", batches["callsign_change"], self.format_callsign_messages)
+        await self.dispatch_messages_batch("teleportation", batches["teleportation"], self.format_teleport_messages)
+        await self.dispatch_messages_batch("activity_change", batches["activity_change"], self.format_activity_messages)
 
     async def dispatch_messages_batch(self, event_type: str, items: list[dict], formatter_fn):
         if not items:

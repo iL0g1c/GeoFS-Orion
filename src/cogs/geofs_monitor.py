@@ -1,5 +1,6 @@
 from discord.ext import commands
 import math
+import time
 from datetime import datetime, timedelta
 from pymongo import UpdateOne
 from datetime import datetime
@@ -21,6 +22,17 @@ class GeoFSMonitor(commands.Cog):
         self.setup_batch_processors(self.mongo_db_database)
 
         self.MAX_REQUESTS = 10
+        self._indexes_ready = False
+
+    def ensure_indexes(self):
+        # Without these, every tick's find() scans the whole users collection.
+        users = self.mongo_db_database['users']
+        try:
+            users.create_index('accountID')
+            users.create_index('Online')
+        except Exception as e:
+            self.logger.error(f"Could not create users indexes: {e}")
+        self._indexes_ready = True
 
     def setup_batch_processors(self, db):
         self.batch_processors = {
@@ -47,7 +59,11 @@ class GeoFSMonitor(commands.Cog):
     def process_users(self):
         try:
             self.bundled_events = []
+            if not self._indexes_ready:
+                self.ensure_indexes()
+            t = {}; t0 = time.monotonic()
             raw = self.map_api.getUsers(False) or []
+            t['map_api'] = time.monotonic() - t0
             if raw == []:
                 self.logger.warning("Map API returned no data. Skipping cycle.")
                 return self.bundled_events
@@ -65,13 +81,20 @@ class GeoFSMonitor(commands.Cog):
 
             # prepare existing map
             cur_ids = [u.userInfo['id'] for u in unique]
-            exist_map = {d['accountID']: d for d in user_coll.find({'accountID':{'$in':cur_ids}})}
+            # Only pull the fields this loop reads. Without a projection every
+            # tick downloads each online user's whole `events` history and
+            # `pastCallsigns` array, which grow forever.
+            t0 = time.monotonic()
+            fields = {'_id': 0, 'accountID': 1, 'Online': 1, 'lastPosition': 1,
+                      'currentAircraft': 1, 'currentCallsign': 1}
+            exist_map = {d['accountID']: d for d in user_coll.find({'accountID':{'$in':cur_ids}}, fields)}
 
             # Handle users going offline
             going_offline = list(user_coll.find({
                 'Online': True,
                 'accountID': {'$nin': cur_ids}
-            }))
+            }, {'_id': 0, 'accountID': 1, 'lastOnline': 1}))
+            t['mongo_find'] = time.monotonic() - t0
             for doc in going_offline:
                 if datetime.now() - doc['lastOnline'] > timedelta(minutes=1):
                     self.logger.debug(f"Account ID: {doc['accountID']} is offline.")
@@ -84,10 +107,8 @@ class GeoFSMonitor(commands.Cog):
                     )
                     self.bundled_events.append({'type': 'activity_change','data': {'acid':doc['accountID'],'status': "offline"}})
             # handle users going online
-            going_online = list(user_coll.find({
-                'Online': False,
-                'accountID': {'$in': cur_ids}
-            }))
+            # already fetched above; no need for a third query
+            going_online = [d for d in exist_map.values() if d.get('Online') is False]
             for doc in going_online:
                 self.logger.debug(f"Account ID: {doc['accountID']} is online.")
                 evt = {'eventType':'online', 'timestamp':datetime.now()}
@@ -147,7 +168,10 @@ class GeoFSMonitor(commands.Cog):
                 )
                 self.batch_processors['users'].add_to_batch(upsert)
 
+            t0 = time.monotonic()
             self.batch_processors['users'].flush_batch()
+            t['mongo_write'] = time.monotonic() - t0
+            self.last_timings = t
             return self.bundled_events
         except Exception as e:
             self.logger.error(f"Network or database error in process_users: {e}")
