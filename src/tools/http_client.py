@@ -4,6 +4,7 @@ from urllib3.util.retry import Retry
 import json
 import time
 import logging
+import threading
 import traceback
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -16,7 +17,7 @@ log.addHandler(handler)
 
 
 def make_session() -> requests.Session:
-    """Create a Session with a urllib3 Retry on POST + Connection: close."""
+    """Create a Session with a urllib3 Retry on POST and keep-alive connections."""
     s = requests.Session()
 
     retry_cfg = Retry(
@@ -30,13 +31,33 @@ def make_session() -> requests.Session:
     adapter = HTTPAdapter(max_retries=retry_cfg)
     s.mount("https://", adapter)
 
-    # avoid stale TLS sockets
-    s.headers.update({"Connection": "close"})
+    # Keep-alive is left ON: reusing the TCP/TLS connection saves a full
+    # handshake (often 300-800 ms) on every poll. Stale sockets are handled by
+    # rebuilding the session on RequestException below.
     return s
 
 
-# one shared session for your entire process
-_session = make_session()
+# One session per thread. requests.Session is not safe to share across
+# threads, and chat polling and the map poller both call safe_post from
+# asyncio.to_thread workers at the same time.
+_local = threading.local()
+
+
+def _get_session() -> requests.Session:
+    s = getattr(_local, "session", None)
+    if s is None:
+        s = _local.session = make_session()
+    return s
+
+
+def _reset_session() -> None:
+    s = getattr(_local, "session", None)
+    if s is not None:
+        try:
+            s.close()
+        except Exception:
+            pass
+    _local.session = make_session()
 
 def safe_post(
     url: str,
@@ -54,11 +75,9 @@ def safe_post(
     • Optionally rebuilds the Session if we suspect a stale socket
     • Returns parsed JSON on success, or None on total failure
     """
-    global _session
-
     for attempt in range(max_json_retries + 1):
         try:
-            resp = _session.post(
+            resp = _get_session().post(
                 url,
                 json=payload,
                 timeout=timeout,
@@ -88,11 +107,7 @@ def safe_post(
 
             if reset_session_on_error:
                 log.info("Re-initialising HTTP session (possible stale socket)")
-                try:
-                    _session.close()
-                except Exception:
-                    pass
-                _session = make_session()
+                _reset_session()
 
         # ---------- back-off before the next loop iteration -------------------
         if attempt < max_json_retries:
