@@ -46,7 +46,6 @@ class ChatLogging(commands.Cog):
         self._last_success_ts = 0.0
         self._last_msgid = None
         self._last_msgid_change_ts = time.time()
-        self._tick_seq = 0
         self._slow_ticks = 0
 
     async def cog_load(self):
@@ -76,21 +75,19 @@ class ChatLogging(commands.Cog):
     # ------------------------------------------------------------------ polling
     @tasks.loop(seconds=0.5)
     async def pollChat(self):
-        self._tick_seq += 1
-        tick_id = self._tick_seq
         loop_start = time.perf_counter()
         status = {"result": "ok", "msgs": 0, "fetch": 0.0}
         try:
-            await self._poll_once(tick_id, status)
+            await self._poll_once(status)
         finally:
             if LOG_LOOP_TIMES:
                 self.logger.info(
-                    "[pollChat] tick %d took %.3fs (getMessages=%.3fs) result=%s msgs=%d",
-                    tick_id, time.perf_counter() - loop_start, status["fetch"],
+                    "[pollChat] took %.3fs (getMessages=%.3fs) result=%s msgs=%d",
+                    time.perf_counter() - loop_start, status["fetch"],
                     status["result"], status["msgs"],
                 )
 
-    async def _poll_once(self, tick_id, status):
+    async def _poll_once(self, status):
         t0 = time.monotonic()
         try:
             messages = await asyncio.to_thread(self.multiplayerAPI.getMessages)
@@ -99,22 +96,22 @@ class ChatLogging(commands.Cog):
             # because cancelling the await would NOT stop the worker thread and
             # the next tick would start a second getMessages racing on lastMsgID.
             status["result"], status["fetch"] = "timeout", time.monotonic() - t0
-            await self._on_poll_failure(tick_id)
+            await self._on_poll_failure()
             return
         except Exception:
             status["result"], status["fetch"] = "error", time.monotonic() - t0
-            self.logger.exception("[tick %d] getMessages error", tick_id)
-            await self._on_poll_failure(tick_id)
+            self.logger.exception("[pollChat] getMessages error")
+            await self._on_poll_failure()
             return
 
         elapsed = time.monotonic() - t0
         status["fetch"], status["msgs"] = elapsed, len(messages)
         if elapsed > 0.5:
             self._slow_ticks += 1
-        self.logger.debug("[tick %d] getMessages %.2fs msgs=%d", tick_id, elapsed, len(messages))
+        self.logger.debug("[pollChat] getMessages %.2fs msgs=%d", elapsed, len(messages))
         self._failures = 0
         self._last_success_ts = time.time()
-        await self._watchdog(tick_id)
+        await self._watchdog()
 
         for msg in messages:
             timestamp = datetime.fromtimestamp(msg["serverTime"])
@@ -130,31 +127,31 @@ class ChatLogging(commands.Cog):
                 f"{ANSI_YELLOW} {msg.get('cs')} {ANSI_RESET}: {msg.get('msg')}"
             )
 
-    async def _on_poll_failure(self, tick_id):
+    async def _on_poll_failure(self):
         self._failures += 1
-        self.logger.warning("[tick %d] getMessages failed (failures=%d)", tick_id, self._failures)
+        self.logger.warning("[pollChat] getMessages failed (failures=%d)", self._failures)
         if self._failures >= 3:
-            await self._rehandshake(tick_id, "3 consecutive failures")
+            await self._rehandshake("3 consecutive failures")
 
-    async def _watchdog(self, tick_id):
+    async def _watchdog(self):
         curr = getattr(self.multiplayerAPI, "lastMsgID", None)
         now = time.time()
         if curr != self._last_msgid:
             self._last_msgid = curr
             self._last_msgid_change_ts = now
         elif now - self._last_msgid_change_ts > 600:
-            await self._rehandshake(tick_id, f"no chat progress for 10m (lastMsgId={curr})")
+            await self._rehandshake(f"no chat progress for 10m (lastMsgId={curr})")
 
-    async def _rehandshake(self, tick_id, reason):
-        self.logger.warning("[tick %d] re-handshake: %s", tick_id, reason)
+    async def _rehandshake(self, reason):
+        self.logger.warning("[pollChat] re-handshake: %s", reason)
         try:
             await asyncio.to_thread(self.multiplayerAPI.handshake)
             self._failures = 0
             self._last_msgid = getattr(self.multiplayerAPI, "lastMsgID", None)
             self._last_msgid_change_ts = time.time()
-            self.logger.info("[tick %d] re-handshake ok (lastMsgId=%s)", tick_id, self._last_msgid)
+            self.logger.info("[pollChat] re-handshake ok (lastMsgId=%s)", self._last_msgid)
         except Exception as e:
-            self.logger.error("[tick %d] re-handshake failed: %s", tick_id, e)
+            self.logger.error("[pollChat] re-handshake failed: %s", e)
 
     # ------------------------------------------------------------------ MongoDB
     @tasks.loop(seconds=0.5)
