@@ -44,7 +44,7 @@ class ChatLogging(commands.Cog):
             self.printMessages.start()
             self.chatHeartbeat.start()
 
-    @tasks.loop(seconds=5)
+    @tasks.loop(seconds=0.5)
     async def printMessages(self):
         # Chat logging loop
         chat_channel_id = self.config.load_config()["chatLogChannel"] # gets config
