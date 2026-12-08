@@ -19,6 +19,7 @@ class ChatLogging(commands.Cog):
         self._last_msgid_change_ts = time.time()
         self._tick_seq = 0
         self.logger = Logger
+        self.chat_channel_id = self.config.load_config()["chatLogChannel"]
 
         # Initialize multiplayer session and configs
         SESSION_ID = SessionID
@@ -48,12 +49,11 @@ class ChatLogging(commands.Cog):
     async def printMessages(self):
         start_time = time.time()
         # Chat logging loop
-        chat_channel_id = self.config.load_config()["chatLogChannel"] # gets config
 
         # gets chat channel and verifies
-        chat_channel = self.bot.get_channel(chat_channel_id)
+        chat_channel = self.bot.get_channel(self.chat_channel_id)
         if chat_channel is None:
-            chat_channel = await self.bot.fetch_channel(chat_channel_id)
+            chat_channel = await self.bot.fetch_channel(self.chat_channel_id)
         
         # logs overall information on chat loop performance
         t_tick = time.time()
@@ -142,7 +142,10 @@ class ChatLogging(commands.Cog):
                 await chat_channel.send(formatted_message, allowed_mentions=AllowedMentions.none())
             if mongodb_documents != []:
                 try:
-                   self.mongo_db_database["chat_messages"].insert_many(mongodb_documents)
+                   await asyncio.to_thread(
+                        self.mongo_db_database["chat_messages"].insert_many,
+                        mongodb_documents, ordered=False
+                    )
                 except Exception as db_err:
                     self.logger.error(f"MongoDB insertion failed: {db_err}")
 
