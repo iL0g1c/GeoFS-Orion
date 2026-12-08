@@ -44,8 +44,9 @@ class ChatLogging(commands.Cog):
             self.printMessages.start()
             self.chatHeartbeat.start()
 
-    @tasks.loop(seconds=5)
+    @tasks.loop(seconds=0.5)
     async def printMessages(self):
+        start_time = time.time()
         # Chat logging loop
         chat_channel_id = self.config.load_config()["chatLogChannel"] # gets config
 
@@ -158,6 +159,8 @@ class ChatLogging(commands.Cog):
                     self.logger.error("[tick %d] drop notice error: %s", tick_id, e)
                 finally:
                     self._drop_count = 0
+        end_time = time.time()
+        print(f"Took {end_time-start_time} seconds to execute.")
 
     @printMessages.before_loop
     async def before_process_tasks(self):
