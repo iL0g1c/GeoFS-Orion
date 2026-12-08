@@ -1,8 +1,12 @@
 import time
 import logging
-import traceback
 from urllib.parse import unquote_plus
+
+import requests
+
 from .http_client import safe_post
+
+UPDATE_URL = "https://mps.geo-fs.com/update"
 
 
 class MultiplayerAPI:
@@ -15,123 +19,88 @@ class MultiplayerAPI:
         self.headers = {
             "Origin": "https://www.geo-fs.com",
             "Referer": "https://www.geo-fs.com/geofs.php",
-            "User-Agent": "Mozilla/5.0"
+            "User-Agent": "Mozilla/5.0",
+        }
+        # Dedicated keep-alive session for chat polling. The shared one in
+        # http_client sends "Connection: close", which forces a fresh TCP + TLS
+        # handshake on every poll (2x a second).
+        self._poll_session = requests.Session()
+        self._poll_session.headers.update(self.headers)
+        self._poll_session.cookies.set("PHPSESSID", self.sessionID)
+
+    def close(self):
+        self._poll_session.close()
+
+    def _body(self, msg_id, ci):
+        return {
+            "origin": "https://www.geo-fs.com",
+            "acid": self.accountID,
+            "sid": self.sessionID,
+            "id": msg_id,
+            "ac": 1,
+            "co": [0.0] * 6,
+            "ve": [0.0] * 6,
+            "st": {"gr": 1, "as": 0},
+            "ro": {"ad": 0},
+            "ti": int(time.time() * 1000),
+            "m": "",
+            "ci": ci,
         }
 
     def handshake(self):
         """Initialize connection; populate self.myID and self.lastMsgID."""
         self.log.info("[mp] handshake: begin")
         while True:
-            body = {
-                "origin": "https://www.geo-fs.com",
-                "acid": self.accountID,
-                "sid": self.sessionID,
-                "id": "",
-                "ac": "1",
-                "co": [9999999999999999]*6,
-                "ve": [0.0]*6,
-                "st": {"gr": True, "as": 0},
-                "ti": int(time.time() * 1000),
-                "ac": 1,
-                "co": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                "ve": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                "st": {"gr": 1, "as": 0},
-                "ro": {"ad": 0},
-                "ti": int(time.time() * 1000),
-                "m": "",
-                "ci": 0
-            }
-
             t0 = time.time()
-            resp = safe_post(
-                "https://mps.geo-fs.com/update",
-                body,
-                timeout=(5, 15),
-                max_json_retries=2,
-                cookies={"PHPSESSID": self.sessionID},
-                headers=self.headers,
-            )
+            body = self._body("", 0)
+            resp = safe_post(UPDATE_URL, body, timeout=(5, 15), max_json_retries=2,
+                             cookies={"PHPSESSID": self.sessionID}, headers=self.headers)
             if not resp:
-                self.log.warning("[mp] handshake step2 failed in %.2fs; retrying…", time.time() - t0)
-                traceback.print_exc()
+                self.log.warning("[mp] handshake step 1 failed; retrying in 5s")
                 time.sleep(5)
                 continue
 
-            # first call gives us myID
-            self.myID = resp.get("myId")
-
-            # second call to pick up lastMsgId
-            body["id"] = self.myID
-            body["ci"] = 0
-            body["ti"] = int(time.time() * 1000)
-
-            t1 = time.time()
-            resp2 = safe_post(
-                "https://mps.geo-fs.com/update",
-                body,
-                timeout=(5, 15),
-                max_json_retries=2,
-                cookies={"PHPSESSID": self.sessionID},
-                headers=self.headers,     
-            )
+            body = self._body(resp.get("myId"), 0)
+            resp2 = safe_post(UPDATE_URL, body, timeout=(5, 15), max_json_retries=2,
+                              cookies={"PHPSESSID": self.sessionID}, headers=self.headers)
             if not resp2:
-                print("Second handshake call failed, retrying in 5s…")
-                traceback.print_exc()
+                self.log.warning("[mp] handshake step 2 failed; retrying in 5s")
                 time.sleep(5)
                 continue
 
             self.myID = resp2.get("myId")
             self.lastMsgID = resp2.get("lastMsgId") or 0
-            self.log.info("[mp] handshake: success myId=%s lastMsgId=%s total=%.2fs", self.myID, self.lastMsgID, time.time() - t0)
+            self.log.info("[mp] handshake ok myId=%s lastMsgId=%s in %.2fs",
+                          self.myID, self.lastMsgID, time.time() - t0)
             return
 
+    def poll_once(self, timeout=(3, 5)) -> list[dict]:
+        """One chat request, no internal retries (the caller owns retry/backoff).
+
+        Raises on any network/HTTP/JSON error so the poll loop can back off.
+        """
+        r = self._poll_session.post(UPDATE_URL, json=self._body(self.myID, self.lastMsgID), timeout=timeout)
+        r.raise_for_status()
+        resp = r.json()
+
+        self.myID = resp.get("myId") or self.myID
+        self.lastMsgID = resp.get("lastMsgId") or self.lastMsgID
+
+        msgs = resp.get("chatMessages") or []
+        server_time = resp["serverTime"] / 1000
+        for m in msgs:
+            m["serverTime"] = server_time
+            if m.get("msg"):
+                m["msg"] = unquote_plus(m["msg"])
+        return msgs
+
+    # kept for anything else that still calls it
     def getMessages(self, max_duration: float = 20.0) -> list[dict]:
-        """Fetch latest chat messages and update self.lastMsgID."""
         start = time.time()
-        self.log.debug("[mp] getMessages: begin myId=%s lastMsgId=%s", self.myID, self.lastMsgID)
         while True:
-            body = {
-                "origin": "https://www.geo-fs.com",
-                "acid": self.accountID,
-                "sid": self.sessionID,
-                "id": self.myID,
-                "ac": "1",
-                "co": [9999999999999999]*6,
-                "ve": [0.0]*6,
-                "st": {"gr": True, "as": 0},
-                "ti": None,
-                "ac": 1,
-                "co": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                "ve": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                "st": {"gr": 1, "as": 0},
-                "ro": {"ad": 0},
-                "ti": int(time.time() * 1000),
-                "m": "",
-                "ci": self.lastMsgID
-            }
-            t0 = time.time()
-            resp = safe_post(
-                "https://mps.geo-fs.com/update",
-                body,
-                timeout=(5, 15),
-                max_json_retries=2,
-                cookies={"PHPSESSID": self.sessionID},
-                headers=self.headers,
-            )
-            if resp:
-                self.myID = resp.get("myId")
-                self.lastMsgID = resp.get("lastMsgId") or self.lastMsgID
-                msgs = resp.get("chatMessages", [])
-
-                for m in msgs:
-                    m["serverTime"] = resp["serverTime"] / 1000
-                    if "msg" in m and m["msg"]:
-                        m["msg"] = unquote_plus(m["msg"])
-                self.log.debug("[mp] getMessages: ok in %.2fs; msgs=%d lastMsgId=%s", time.time() - t0, len(msgs), self.lastMsgID)
-                return msgs
-
-            self.log.warning("[mp] getMessages: request failed in %.2fs (elapsed %.2fs); retrying…", time.time() - t0, time.time() - start)
-            traceback.print_exc()
-            if time.time() - start >=max_duration:
-                raise TimeoutError("getMessages: soft deadline exceeded")
-            time.sleep(2)
+            try:
+                return self.poll_once()
+            except Exception as e:
+                if time.time() - start >= max_duration:
+                    raise TimeoutError(f"getMessages: soft deadline exceeded ({e})")
+                time.sleep(2)
